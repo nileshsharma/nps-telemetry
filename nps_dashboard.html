@@ -1,0 +1,222 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>NurturePureShield — BLE Telemetry Sync</title>
+  <style>
+    body { font-family: system-ui, -apple-system, sans-serif; background: #0f172a; color: #f8fafc; margin: 0; padding: 20px; }
+    .container { max-width: 900px; margin: 0 auto; }
+    h1 { font-size: 1.4rem; margin-bottom: 4px; }
+    .status { font-size: 0.9rem; color: #94a3b8; margin-bottom: 16px; }
+    .controls { display: flex; flex-wrap: wrap; gap: 10px; margin-bottom: 20px; }
+    button { padding: 10px 16px; border: none; border-radius: 8px; font-weight: 600; cursor: pointer; font-size: 0.9rem; }
+    .btn-primary { background: #2563eb; color: white; }
+    .btn-secondary { background: #334155; color: #f8fafc; }
+    .btn-danger { background: #dc2626; color: white; }
+    button:disabled { opacity: 0.45; cursor: not-allowed; }
+    .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 12px; margin-bottom: 20px; }
+    .card { background: #1e293b; padding: 14px; border-radius: 10px; border: 1px solid #334155; }
+    .card .label { font-size: 0.75rem; color: #94a3b8; text-transform: uppercase; }
+    .card .val { font-size: 1.5rem; font-weight: 700; margin-top: 4px; }
+    table { width: 100%; border-collapse: collapse; background: #1e293b; border-radius: 10px; overflow: hidden; font-size: 0.85rem; }
+    th, td { padding: 10px 12px; text-align: left; border-bottom: 1px solid #334155; }
+    th { background: #0f172a; color: #94a3b8; font-weight: 600; }
+    .badge-ok { background: #14532d; color: #86efac; padding: 2px 6px; border-radius: 4px; font-size: 0.75rem; }
+    .badge-err { background: #7f1d1d; color: #fca5a5; padding: 2px 6px; border-radius: 4px; font-size: 0.75rem; }
+  </style>
+</head>
+<body>
+<div class="container">
+  <h1>NurturePureShield — Phase 1 Telemetry</h1>
+  <div class="status" id="status">Status: Disconnected</div>
+
+  <div class="controls">
+    <button class="btn-primary" id="btnConnect">Connect to NPS-Purifier-01</button>
+    <button class="btn-secondary" id="btnSync" disabled>Sync Now</button>
+    <button class="btn-secondary" id="btnCsv" disabled>Export CSV</button>
+    <button class="btn-danger" id="btnReset" disabled>Reset Flash (0xFF)</button>
+  </div>
+
+  <div class="cards">
+    <div class="card"><div class="label">Latest PM2.5</div><div class="val" id="cardPm25">-- µg/m³</div></div>
+    <div class="card"><div class="label">Latest PM1.0</div><div class="val" id="cardPm10">-- µg/m³</div></div>
+    <div class="card"><div class="label">Latest PM10</div><div class="val" id="cardPm100">-- µg/m³</div></div>
+    <div class="card"><div class="label">Synced Records</div><div class="val" id="cardCount">0</div></div>
+  </div>
+
+  <table>
+    <thead>
+      <tr>
+        <th>Timestamp (Local)</th>
+        <th>Boot / Uptime</th>
+        <th>PM1.0</th>
+        <th>PM2.5</th>
+        <th>PM10</th>
+        <th>CRC16</th>
+      </tr>
+    </thead>
+    <tbody id="tableBody"></tbody>
+  </table>
+</div>
+
+<script>
+  const SERVICE_UUID   = '4fafc201-1fb5-459e-8fcc-c5c9c331914b';
+  const CHAR_META_UUID = 'beb5483e-36e1-4688-b7f5-ea07361b26a8';
+  const CHAR_SYNC_UUID = '1c95d5e3-d8f7-413a-bf3d-7a2e5d7be87e';
+  const RECORD_SIZE    = 24;
+  const RING_CAPACITY  = 4096 * 24;
+
+  let device = null, metaChar = null, syncChar = null;
+  let anchorPhoneMs = Date.now(), anchorUptimeSec = 0;
+  let highestConfirmedOffset = null, ackTimer = null;
+  const records = [];
+
+  const statusEl = document.getElementById('status');
+  const setStatus = (msg) => { statusEl.textContent = 'Status: ' + msg; };
+
+  function calcCRC16(bytes) {
+    let crc = 0xFFFF;
+    for (let i = 0; i < bytes.length; i++) {
+      crc ^= (bytes[i] << 8);
+      for (let j = 0; j < 8; j++) {
+        crc = (crc & 0x8000) ? ((crc << 1) ^ 0x1021) & 0xFFFF : (crc << 1) & 0xFFFF;
+      }
+    }
+    return crc;
+  }
+
+  document.getElementById('btnConnect').onclick = async () => {
+    try {
+      setStatus('Scanning for NPS-Purifier-01...');
+      device = await navigator.bluetooth.requestDevice({
+        filters: [{ name: 'NPS-Purifier-01' }],
+        optionalServices: [SERVICE_UUID]
+      });
+      device.addEventListener('gattserverdisconnected', () => {
+        setStatus('Disconnected');
+        ['btnSync', 'btnReset'].forEach(id => document.getElementById(id).disabled = true);
+      });
+
+      const server = await device.gatt.connect();
+      const service = await server.getPrimaryService(SERVICE_UUID);
+      metaChar = await service.getCharacteristic(CHAR_META_UUID);
+      syncChar = await service.getCharacteristic(CHAR_SYNC_UUID);
+
+      await syncChar.startNotifications();
+      syncChar.addEventListener('characteristicvaluechanged', handleNotification);
+
+      ['btnSync', 'btnReset'].forEach(id => document.getElementById(id).disabled = false);
+      setStatus('Connected to NPS-Purifier-01');
+      await triggerSync();
+    } catch (err) {
+      setStatus('Error: ' + err.message);
+    }
+  };
+
+  async function triggerSync() {
+    if (!metaChar || !syncChar) return;
+    setStatus('Reading DEVICE_META...');
+    const metaView = await metaChar.readValue();
+    anchorPhoneMs = Date.now();
+    anchorUptimeSec = metaView.getUint32(0, true);
+    const unreadBytes = metaView.getUint32(12, true);
+
+    if (unreadBytes < RECORD_SIZE) {
+      setStatus('Up to date (0 unread records)');
+      return;
+    }
+    setStatus(`Streaming ${Math.floor(unreadBytes / RECORD_SIZE)} unread records...`);
+    await syncChar.writeValue(new Uint8Array([0x01]));
+  }
+
+  function handleNotification(event) {
+    const dv = event.target.value;
+    if (dv.byteLength < 4 + RECORD_SIZE) return;
+
+    let offset = dv.getUint32(0, true);
+    const count = Math.floor((dv.byteLength - 4) / RECORD_SIZE);
+
+    for (let i = 0; i < count; i++) {
+      const start = 4 + i * RECORD_SIZE;
+      const slice = new Uint8Array(dv.buffer, dv.byteOffset + start, RECORD_SIZE);
+      const storedCrc = dv.getUint16(start + 22, true);
+      const valid = (storedCrc === calcCRC16(slice.subarray(0, 22)));
+
+      const bootCount = dv.getUint32(start, true);
+      const uptimeSec = dv.getUint32(start + 4, true);
+      const pm1_0 = dv.getUint16(start + 8, true) / 10.0;
+      const pm2_5 = dv.getUint16(start + 10, true) / 10.0;
+      const pm10  = dv.getUint16(start + 12, true) / 10.0;
+
+      const ageMs = Math.max(0, (anchorUptimeSec - uptimeSec) * 1000);
+      const ts = new Date(anchorPhoneMs - ageMs);
+
+      records.push({ ts, offset, bootCount, uptimeSec, pm1_0, pm2_5, pm10, valid });
+      offset = (offset + RECORD_SIZE) % RING_CAPACITY;
+    }
+
+    highestConfirmedOffset = offset;
+    renderUI();
+
+    clearTimeout(ackTimer);
+    ackTimer = setTimeout(sendAck, 250);
+  }
+
+  async function sendAck() {
+    if (highestConfirmedOffset === null || !syncChar) return;
+    const ackBuf = new ArrayBuffer(5);
+    const view = new DataView(ackBuf);
+    view.setUint8(0, 0x02);
+    view.setUint32(1, highestConfirmedOffset, true);
+    await syncChar.writeValue(ackBuf);
+    setStatus(`Sync complete & ACKed (${records.length} total records)`);
+    highestConfirmedOffset = null;
+  }
+
+  function renderUI() {
+    if (!records.length) return;
+    const latest = records[records.length - 1];
+    document.getElementById('cardPm25').textContent = `${latest.pm2_5.toFixed(1)} µg/m³`;
+    document.getElementById('cardPm10').textContent = `${latest.pm1_0.toFixed(1)} µg/m³`;
+    document.getElementById('cardPm100').textContent = `${latest.pm10.toFixed(1)} µg/m³`;
+    document.getElementById('cardCount').textContent = records.length;
+    document.getElementById('btnCsv').disabled = false;
+
+    const tbody = document.getElementById('tableBody');
+    tbody.innerHTML = records.slice().reverse().slice(0, 50).map(r => `
+      <tr>
+        <td>${r.ts.toLocaleTimeString()}</td>
+        <td>#${r.bootCount} (+${r.uptimeSec}s)</td>
+        <td>${r.pm1_0.toFixed(1)}</td>
+        <td><strong>${r.pm2_5.toFixed(1)}</strong></td>
+        <td>${r.pm10.toFixed(1)}</td>
+        <td><span class="${r.valid ? 'badge-ok' : 'badge-err'}">${r.valid ? 'CRC OK' : 'ERR'}</span></td>
+      </tr>
+    `).join('');
+  }
+
+  document.getElementById('btnSync').onclick = triggerSync;
+
+  document.getElementById('btnReset').onclick = async () => {
+    if (!syncChar) return;
+    await syncChar.writeValue(new Uint8Array([0xFF]));
+    records.length = 0;
+    renderUI();
+    document.getElementById('tableBody').innerHTML = '';
+    document.getElementById('cardCount').textContent = '0';
+    setStatus('Ring-buffer reset (0xFF sent)');
+  };
+
+  document.getElementById('btnCsv').onclick = () => {
+    const header = 'timestamp_iso,boot_count,uptime_sec,pm1_0,pm2_5,pm10,crc_valid\n';
+    const rows = records.map(r => `${r.ts.toISOString()},${r.bootCount},${r.uptimeSec},${r.pm1_0},${r.pm2_5},${r.pm10},${r.valid}`).join('\n');
+    const blob = new Blob([header + rows], { type: 'text/csv' });
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = `nps_telemetry_${Date.now()}.csv`;
+    a.click();
+  };
+</script>
+</body>
+</html>
